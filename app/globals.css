@@ -636,6 +636,11 @@ textarea.input { border-radius: var(--r-ctl); height: auto; padding: 10px 14px; 
 .sheet__sub { color: var(--muted); font-size: var(--fs-md); margin-top: 4px; }
 .sheet__body { padding: 18px 22px; display: grid; gap: 14px; }
 .sheet__grid { display: grid; grid-template-columns: 1fr 1fr; gap: 14px; }
+/* Empat tanda vital sejajar pada form Catat Kunjungan (layar lebar). */
+.vitals-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 14px; }
+@media (min-width: 1024px) {
+  .vitals-grid { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+}
 .sheet__foot { display: flex; justify-content: flex-end; gap: 10px; padding: 0 22px 22px; }
 
 /* command palette */

@@ -445,9 +445,11 @@ function VisitForm() {
       title="Catat Kunjungan"
       crumbs={[{ label: 'UKS', href: '/' }, { label: 'Kunjungan', href: '/visits' }, { label: 'Catat' }]}
     >
-      <div className="grid grid-cols-1 lg:grid-cols-3 gap-4 items-start">
-        {/* Search */}
-        <div className="card">
+      <div className="grid grid-cols-1 lg:grid-cols-[minmax(0,0.9fr)_minmax(0,1.1fr)] gap-4 items-start">
+        {/* Kolom kiri: pencarian + data siswa */}
+        <div className="grid gap-4 content-start">
+          {/* Search */}
+          <div className="card">
           <div className="card__head">
             <h2 className="card__title"><Search className="ico" />Cari Siswa</h2>
           </div>
@@ -553,6 +555,7 @@ function VisitForm() {
             </div>
           )}
         </div>
+        </div>
 
         {/* Form */}
         <div className="card">
@@ -616,7 +619,7 @@ function VisitForm() {
               )}
             </div>
 
-            <div className="sheet__grid">
+            <div className="vitals-grid">
               <div className="field">
                 <label className="field__label">Suhu (°C)</label>
                 <input
