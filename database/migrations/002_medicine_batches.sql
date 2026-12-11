@@ -22,10 +22,9 @@ create index if not exists medicine_batches_medicine_idx
 create index if not exists medicine_batches_school_idx
   on public.medicine_batches(school_id);
 
-drop trigger if exists set_school_id on public.medicine_batches;
-create trigger set_school_id
-  before insert on public.medicine_batches
-  for each row execute function public.set_school_id();
+-- school_id sudah otomatis lewat DEFAULT public.current_school_id() di atas.
+-- Tidak memakai trigger public.set_school_id() supaya migrasi ini tetap bisa
+-- dijalankan walau 001_tenant_defaults.sql belum pernah diterapkan.
 
 alter table public.medicine_batches enable row level security;
 

@@ -10,6 +10,7 @@ import { AppShell } from '@/components/layout/app-shell';
 import { visitStatusLabels } from '@/lib/visit-status';
 import type { DispenseResult, MedicineBatchRow, MedicineRow, StudentRow } from '@/lib/database.types';
 import { ageFromBirthDate } from '@/lib/utils';
+import { expiryState } from '@/lib/stock';
 import {
   Search,
   UserRound,
@@ -23,6 +24,8 @@ import {
   Plus,
   Minus,
   History,
+  ChevronDown,
+  Clock,
 } from 'lucide-react';
 
 type Status = 'back_to_class' | 'referred' | 'picked_up';
@@ -61,6 +64,8 @@ function VisitForm() {
   const [searching, setSearching] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  // Waktu acuan untuk menilai kedaluwarsa (diisi sekali saat data dimuat).
+  const [now, setNow] = useState(0);
 
   const [chiefComplaint, setChiefComplaint] = useState('');
   const [temperature, setTemperature] = useState('');
@@ -83,6 +88,7 @@ function VisitForm() {
       dosage: string | null;
       qty: number;
       stock: number;
+      batchId: string | null;
     }[]
   >([]);
 
@@ -142,13 +148,140 @@ function VisitForm() {
         .gt('qty', 0)
         .order('expiry_date', { ascending: true, nullsFirst: false });
       setBatches((data ?? []) as MedicineBatchRow[]);
+      setNow(Date.now());
     })();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  /** Ringkasan batch terdekat kedaluwarsa untuk satu obat. */
+  // Perbarui waktu acuan berkala: batch yang lewat otomatis hilang dari
+  // pilihan obat tanpa perlu reload halaman.
+  useEffect(() => {
+    const timer = setInterval(() => setNow(Date.now()), 30_000);
+    return () => clearInterval(timer);
+  }, []);
+
+  // Jaga pilihan obat tetap aman saat batch berubah/kedaluwarsa di tengah
+  // pengisian form: ganti ke batch valid terdekat atau keluarkan obatnya.
+  useEffect(() => {
+    // eslint-disable-next-line react-hooks/set-state-in-effect
+    setSelectedMeds((prev) => {
+      let changed = false;
+      const next: typeof prev = [];
+      for (const p of prev) {
+        const all = batches.filter((b) => b.medicine_id === p.id && (b.qty ?? 0) > 0);
+        // Belum ada catatan batch (migrasi 002 belum jalan): pakai tanggal obat.
+        if (all.length === 0) {
+          const med = medicines.find((m) => m.id === p.id);
+          if (!med || expiryState(med.expiry_date, now) === 'expired') {
+            changed = true;
+            continue;
+          }
+          next.push(p);
+          continue;
+        }
+        const options = all.filter((b) => expiryState(b.expiry_date, now) !== 'expired');
+        if (options.length === 0) {
+          changed = true;
+          continue;
+        }
+        const chosen = options.find((b) => b.id === p.batchId) ?? options[0];
+        const cap = chosen.qty ?? 0;
+        if (chosen.id !== p.batchId || p.stock !== cap || p.qty > cap) {
+          changed = true;
+          next.push({
+            ...p,
+            batchId: chosen.id,
+            stock: cap,
+            qty: Math.max(1, Math.min(p.qty, cap)),
+          });
+        } else {
+          next.push(p);
+        }
+      }
+      return changed ? next : prev;
+    });
+  }, [now, batches, medicines]);
+
+  const batchValid = (expiry: string | null) =>
+    expiryState(expiry, now) !== 'expired';
+
+  /** Batch aktif (qty > 0) satu obat, batch kedaluwarsa di urutan bawah. */
+  function activeBatches(id: string) {
+    return batches
+      .filter((b) => b.medicine_id === id && (b.qty ?? 0) > 0)
+      .sort((a, b) => {
+        const aExp = expiryState(a.expiry_date, now) === 'expired' ? 1 : 0;
+        const bExp = expiryState(b.expiry_date, now) === 'expired' ? 1 : 0;
+        if (aExp !== bExp) return aExp - bExp;
+        const aTime = a.expiry_date ? new Date(a.expiry_date).getTime() : Number.POSITIVE_INFINITY;
+        const bTime = b.expiry_date ? new Date(b.expiry_date).getTime() : Number.POSITIVE_INFINITY;
+        return aTime - bTime;
+      });
+  }
+
+  /**
+   * Sisa yang boleh diberikan: jumlah batch yang belum kedaluwarsa.
+   * Bila batch belum tercatat (migrasi 002 belum jalan), pakai stok obat.
+   */
+  function availableOf(m: MedicineRow) {
+    const all = batches.filter((b) => b.medicine_id === m.id && (b.qty ?? 0) > 0);
+    if (all.length === 0) {
+      return expiryState(m.expiry_date, now) === 'expired' ? 0 : m.stock ?? 0;
+    }
+    return all
+      .filter((b) => batchValid(b.expiry_date))
+      .reduce((sum, b) => sum + (b.qty ?? 0), 0);
+  }
+
+  /** Kedaluwarsa bila semua batch lewat, atau tanggal obat lewat bila tanpa batch. */
+  function isExpiredMedicine(m: MedicineRow) {
+    const all = batches.filter((b) => b.medicine_id === m.id && (b.qty ?? 0) > 0);
+    if (all.length > 0) {
+      return all.every((b) => expiryState(b.expiry_date, now) === 'expired');
+    }
+    return expiryState(m.expiry_date, now) === 'expired';
+  }
+
+  /** Teks kedaluwarsa untuk dropdown obat; pakai batch, atau tanggal obat bila batch belum ada. */
+  function expiryTextOf(id: string) {
+    const fifo = fifoOf(id);
+    const med = medicines.find((m) => m.id === id);
+    const unit = med?.unit ?? '';
+    if (fifo) {
+      return `Kedaluwarsa terdekat ${fifo.expiry ?? '—'} · sisa ${fifo.qty} ${unit}${
+        fifo.more > 0 ? ` (+${fifo.more} batch)` : ''
+      }`;
+    }
+    if (med?.expiry_date) {
+      return `Kedaluwarsa ${new Date(med.expiry_date).toLocaleDateString('id-ID', {
+        day: '2-digit',
+        month: 'short',
+        year: 'numeric',
+      })} · sisa ${med.stock ?? 0} ${unit}`;
+    }
+    return 'Belum ada batch tercatat';
+  }
+
+  /** Batch yang masih berlaku (qty > 0), urut kedaluwarsa terdekat. */
+  function validBatchesOf(id: string) {
+    return activeBatches(id).filter((b) => batchValid(b.expiry_date));
+  }
+
+  function batchLabel(b: MedicineBatchRow) {
+    const date = b.expiry_date
+      ? new Date(b.expiry_date).toLocaleDateString('id-ID', {
+          day: '2-digit',
+          month: 'short',
+          year: 'numeric',
+        })
+      : 'Tanpa tanggal';
+    const med = medicines.find((m) => m.id === b.medicine_id);
+    return `${date} · sisa ${b.qty ?? 0} ${med?.unit ?? ''}`.trim();
+  }
+
+  /** Ringkasan batch terdekat kedaluwarsa untuk satu obat (hanya yang berlaku). */
   function fifoOf(id: string) {
-    const list = batches.filter((b) => b.medicine_id === id && (b.qty ?? 0) > 0);
+    const list = activeBatches(id).filter((b) => batchValid(b.expiry_date));
     if (list.length === 0) return null;
     const first = list[0];
     return {
@@ -168,35 +301,79 @@ function VisitForm() {
     ? medicines
         .filter((m) => {
           const t = medQuery.trim().toLowerCase();
-          return m.name?.toLowerCase().includes(t) || (m.category ?? '').toLowerCase().includes(t);
+          const matches =
+            m.name?.toLowerCase().includes(t) || (m.category ?? '').toLowerCase().includes(t);
+          // Obat yang seluruh stoknya kedaluwarsa tidak boleh dipilih.
+          return matches && !isExpiredMedicine(m);
         })
         .slice(0, 6)
     : [];
 
   function addMed(m: MedicineRow) {
-    if ((m.stock ?? 0) <= 0) {
-      toast.error(`Stok ${m.name} habis. Tambah stok dulu di halaman Inventaris.`, 'Stok Habis');
+    const allBatches = batches.filter((b) => b.medicine_id === m.id && (b.qty ?? 0) > 0);
+    const firstBatch = validBatchesOf(m.id)[0] ?? null;
+
+    // Tanpa catatan batch (migrasi 002 belum jalan) pakai stok obat, kecuali
+    // tanggal obat sudah lewat — stok kedaluwarsa tidak boleh dipakai.
+    // Dengan batch, stok yang boleh dipakai hanya batch terdekat yang dipilih.
+    const available =
+      allBatches.length > 0
+        ? firstBatch?.qty ?? 0
+        : expiryState(m.expiry_date, now) === 'expired'
+          ? 0
+          : m.stock ?? 0;
+
+    if (available <= 0) {
+      toast.error(
+        `Stok ${m.name} habis atau sudah kedaluwarsa. Tambah stok dulu di halaman Inventaris.`,
+        'Stok Tidak Tersedia'
+      );
       return;
     }
+
     setSelectedMeds((prev) => {
       const existing = prev.find((p) => p.id === m.id);
       if (existing) {
+        if (existing.qty >= existing.stock) return prev;
         return prev.map((p) => (p.id === m.id ? { ...p, qty: p.qty + 1 } : p));
       }
-      return [...prev, {
-        id: m.id,
-        name: m.name,
-        unit: m.unit ?? null,
-        dosage: m.dosage ?? null,
-        qty: 1,
-        stock: m.stock ?? 0,
-      }];
+      return [
+        ...prev,
+        {
+          id: m.id,
+          name: m.name,
+          unit: m.unit ?? null,
+          dosage: m.dosage ?? null,
+          qty: 1,
+          stock: available,
+          batchId: firstBatch?.id ?? null,
+        },
+      ];
     });
     setMedQuery('');
   }
 
   function changeQty(id: string, qty: number) {
     setSelectedMeds((prev) => prev.map((p) => (p.id === id ? { ...p, qty } : p)));
+  }
+
+  /** Pilih batch/kedaluwarsa yang dipakai; jumlah dibatasi sisa batch itu. */
+  function changeBatch(id: string, batchId: string) {
+    setSelectedMeds((prev) =>
+      prev.map((p) => {
+        if (p.id !== id) return p;
+        const batch = batches.find((b) => b.id === batchId && b.medicine_id === id);
+        // Batch kedaluwarsa tidak boleh dipilih.
+        if (!batch || expiryState(batch.expiry_date, now) === 'expired') return p;
+        const cap = batch.qty ?? 0;
+        return {
+          ...p,
+          batchId: batch.id,
+          stock: cap,
+          qty: Math.max(1, Math.min(p.qty, cap)),
+        };
+      })
+    );
   }
 
   function removeMed(id: string) {
@@ -335,7 +512,12 @@ function VisitForm() {
     // Jalur utama: RPC atomik di database (mengunci baris obat).
     let handled = false;
     if (selectedMeds.length > 0) {
-      const items = selectedMeds.map((m) => ({ id: m.id, qty: m.qty, name: m.name }));
+      const items = selectedMeds.map((m) => ({
+        id: m.id,
+        qty: m.qty,
+        name: m.name,
+        batch_id: m.batchId,
+      }));
       const { data: rpcData, error: rpcError } = await supabase.rpc('dispense_medicines', {
         p_visit_id: visit.id,
         p_items: items,
@@ -356,12 +538,42 @@ function VisitForm() {
     }
 
     // Fallback bila migrasi RPC belum dijalankan: compare-and-set lama.
+    // Tetap tolak batch/stok kedaluwarsa agar aturan "obat lewat tidak boleh
+    // diberikan" berlaku juga tanpa RPC.
     if (!handled) {
       for (const item of selectedMeds) {
+        const knownBatches = batches.filter(
+          (b) => b.medicine_id === item.id && (b.qty ?? 0) > 0
+        );
+        if (!item.batchId && knownBatches.length > 0) {
+          skipped.push(`${item.name} (batch belum dipilih)`);
+          continue;
+        }
+
+        let batchQty: number | null = null;
+        if (item.batchId) {
+          const { data: batch } = await supabase
+            .from('medicine_batches')
+            .select('id,medicine_id,qty,expiry_date')
+            .eq('id', item.batchId)
+            .maybeSingle();
+
+          if (
+            !batch ||
+            batch.medicine_id !== item.id ||
+            (batch.qty ?? 0) <= 0 ||
+            expiryState(batch.expiry_date, Date.now()) === 'expired'
+          ) {
+            skipped.push(`${item.name} (batch kedaluwarsa)`);
+            continue;
+          }
+          batchQty = batch.qty ?? 0;
+        }
+
         // Baca stok terkini supaya pengurangan akurat walau ada perubahan bersamaan.
         const { data: fresh } = await supabase
           .from('medicines')
-          .select('id,stock,name')
+          .select('id,stock,name,expiry_date')
           .eq('id', item.id)
           .maybeSingle();
 
@@ -371,7 +583,22 @@ function VisitForm() {
           continue;
         }
 
-        const take = Math.min(item.qty, available);
+        if (!item.batchId && expiryState(fresh.expiry_date, Date.now()) === 'expired') {
+          skipped.push(`${item.name} (kedaluwarsa)`);
+          continue;
+        }
+
+        const take = Math.min(
+          item.qty,
+          available,
+          item.stock > 0 ? item.stock : item.qty,
+          batchQty ?? Number.POSITIVE_INFINITY
+        );
+        if (take <= 0) {
+          skipped.push(`${item.name} (stok habis)`);
+          continue;
+        }
+
         // Compare-and-set: hanya terapkan bila stok masih sama dengan yang dibaca.
         const { data: updated } = await supabase
           .from('medicines')
@@ -393,6 +620,15 @@ function VisitForm() {
           reference_id: visit.id,
           notes: `Diberikan pada kunjungan siswa ${student.full_name}`,
         });
+
+        // Kurangi batch yang dipilih (best-effort; RPC utama menangani atomik).
+        if (item.batchId && batchQty !== null) {
+          await supabase
+            .from('medicine_batches')
+            .update({ qty: Math.max(0, batchQty - take) })
+            .eq('id', item.batchId)
+            .eq('qty', batchQty);
+        }
         dispensed.push(`${fresh.name} ×${take}`);
       }
     }
@@ -698,7 +934,6 @@ function VisitForm() {
                     ) : (
                       <div className="medpick__list">
                         {medResults.map((m) => {
-                          const fifo = fifoOf(m.id);
                           return (
                             <button
                               key={m.id}
@@ -713,19 +948,13 @@ function VisitForm() {
                                 <b>{m.name}</b>
                                 <div className="medmeta">
                                   <span className="medmeta__line">
-                                    {m.category || 'Tanpa kategori'} · stok <b>{m.stock ?? 0}</b>{' '}
-                                    {m.unit ?? ''}
+                                    {m.category || 'Tanpa kategori'} · stok{' '}
+                                    <b>{availableOf(m)}</b> {m.unit ?? ''}
                                   </span>
                                   {m.dosage && (
                                     <span className="medmeta__line">Dosis: {m.dosage}</span>
                                   )}
-                                  <span className="medmeta__line">
-                                    {fifo
-                                      ? `Batch terdekat: ${fifo.qty} ${m.unit ?? ''}${
-                                          fifo.expiry ? ` s.d. ${fifo.expiry}` : ''
-                                        }${fifo.more > 0 ? ` · +${fifo.more} batch` : ''}`
-                                      : 'Belum ada batch tercatat'}
-                                  </span>
+                                  <span className="medmeta__line">{expiryTextOf(m.id)}</span>
                                 </div>
                               </div>
                               <Plus className="ico muted" />
@@ -740,7 +969,7 @@ function VisitForm() {
                       <div className="medpick__selhead">Obat dipilih</div>
                       <div className="medpick__sel">
                         {selectedMeds.map((s) => {
-                          const fifo = fifoOf(s.id);
+                          const validBatches = validBatchesOf(s.id);
                           return (
                             <div key={s.id} className="medpick__selrow">
                               <span className="av av--sm av--amber">
@@ -750,16 +979,34 @@ function VisitForm() {
                                 <b>{s.name}</b>
                                 <div className="medmeta">
                                   <span className="medmeta__line">
-                                    Stok tersedia <b>{s.stock}</b> {s.unit ?? ''}
+                                    Stok dipakai <b>{s.stock}</b> {s.unit ?? ''}
                                   </span>
                                   {s.dosage && (
                                     <span className="medmeta__line">Dosis: {s.dosage}</span>
                                   )}
-                                  {fifo && (
-                                    <span className="medmeta__line">
-                                      Pakai dulu {fifo.qty} {s.unit ?? ''}
-                                      {fifo.expiry ? ` (exp ${fifo.expiry})` : ''}
-                                    </span>
+                                  {validBatches.length > 0 ? (
+                                    <label className="batch-select">
+                                      <span className="batch-select__label">
+                                        Pilih kedaluwarsa
+                                      </span>
+                                      <div className="batch-select__control">
+                                        <Clock className="ico" />
+                                        <select
+                                          value={s.batchId ?? ''}
+                                          onChange={(e) => changeBatch(s.id, e.target.value)}
+                                          aria-label={`Pilih kedaluwarsa ${s.name}`}
+                                        >
+                                          {validBatches.map((b) => (
+                                            <option key={b.id} value={b.id}>
+                                              {batchLabel(b)}
+                                            </option>
+                                          ))}
+                                        </select>
+                                        <ChevronDown className="ico batch-select__chev" />
+                                      </div>
+                                    </label>
+                                  ) : (
+                                    <span className="medmeta__line">{expiryTextOf(s.id)}</span>
                                   )}
                                 </div>
                               </div>

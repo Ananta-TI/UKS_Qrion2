@@ -70,11 +70,6 @@ function dayKey(date: Date) {
   return `${date.getFullYear()}-${date.getMonth()}-${date.getDate()}`;
 }
 
-function deltaText(delta: number) {
-  if (delta === 0) return 'tetap';
-  return `${delta > 0 ? 'naik' : 'turun'} ${Math.abs(delta)}%`;
-}
-
 function percent(part: number, total: number) {
   return total ? Math.round((part / total) * 100) : 0;
 }
@@ -141,6 +136,57 @@ function buildTrendPoints(
     label: bucket.label,
     total: bucket.total,
   }));
+}
+
+/** Path SVG sparkline kartu ringkasan (garis + area di bawahnya). */
+function sparkGeometry(values: number[]) {
+  const width = 240;
+  const height = 52;
+  const pad = 3;
+  const max = Math.max(1, ...values);
+  const count = Math.max(values.length, 2);
+  const step = (width - pad * 2) / (count - 1);
+
+  let points = values.map((value, index) => ({
+    x: pad + index * step,
+    y: height - pad - (value / max) * (height - pad * 2),
+  }));
+
+  if (points.length === 0) {
+    points = [
+      { x: pad, y: height - pad },
+      { x: width - pad, y: height - pad },
+    ];
+  } else if (points.length === 1) {
+    points.push({ x: width - pad, y: points[0].y });
+  }
+
+  const line =
+    points.length < 3
+      ? points
+          .map(
+            (point, index) =>
+              `${index === 0 ? 'M' : 'L'} ${point.x.toFixed(1)} ${point.y.toFixed(1)}`
+          )
+          .join(' ')
+      : (() => {
+          let path = `M ${points[0].x.toFixed(1)} ${points[0].y.toFixed(1)}`;
+          for (let index = 0; index < points.length - 1; index += 1) {
+            const p0 = points[index - 1] ?? points[index];
+            const p1 = points[index];
+            const p2 = points[index + 1];
+            const p3 = points[index + 2] ?? p2;
+            const cp1x = p1.x + (p2.x - p0.x) / 6;
+            const cp1y = p1.y + (p2.y - p0.y) / 6;
+            const cp2x = p2.x - (p3.x - p1.x) / 6;
+            const cp2y = p2.y - (p3.y - p1.y) / 6;
+            path += ` C ${cp1x.toFixed(1)} ${cp1y.toFixed(1)}, ${cp2x.toFixed(1)} ${cp2y.toFixed(1)}, ${p2.x.toFixed(1)} ${p2.y.toFixed(1)}`;
+          }
+          return path;
+        })();
+  const area = `${line} L ${points[points.length - 1].x.toFixed(1)} ${height} L ${points[0].x.toFixed(1)} ${height} Z`;
+
+  return { line, area };
 }
 
 export default async function DashboardPage({
@@ -255,6 +301,16 @@ export default async function DashboardPage({
 
   const trendPoints = buildTrendPoints(period.days, periodStart, now, visits);
 
+  // Sparkline kartu ringkasan: 7 hari terakhir dan bulan berjalan.
+  const todaySparkStart = new Date(todayStart);
+  todaySparkStart.setDate(todaySparkStart.getDate() - 6);
+  const todaySpark = sparkGeometry(
+    buildTrendPoints(7, todaySparkStart, now, visits).map((point) => point.total)
+  );
+  const monthSpark = sparkGeometry(
+    buildTrendPoints(now.getDate(), monthStart, now, visits).map((point) => point.total)
+  );
+
   const lowStockAll = medicines.filter((medicine) =>
     isLowStock(medicine.stock, medicine.min_stock)
   );
@@ -292,91 +348,214 @@ export default async function DashboardPage({
 
   const recentVisits = visits.slice(0, 5);
 
+  // Tiga siswa dengan kunjungan terbanyak. Pakai tahun berjalan bila ada
+  // datanya, kalau belum ada pakai seluruh data yang termuat.
+  const sickSource = yearVisits.length > 0 ? yearVisits : visits;
+  const sickPeriodLabel = yearVisits.length > 0 ? 'Tahun ini' : 'Semua data';
+  const sickMap = new Map<
+    string,
+    { id: string; name: string; className: string | null; count: number; lastComplaint: string | null }
+  >();
+  for (const visit of sickSource) {
+    const student = visit.students;
+    const item = sickMap.get(visit.student_id) ?? {
+      id: visit.student_id,
+      name: student?.full_name ?? 'Siswa',
+      className: student?.class ?? null,
+      count: 0,
+      lastComplaint: null,
+    };
+    item.count += 1;
+    if (!item.lastComplaint && visit.chief_complaint?.trim()) {
+      item.lastComplaint = visit.chief_complaint.trim();
+    }
+    sickMap.set(visit.student_id, item);
+  }
+  const topSick = [...sickMap.values()]
+    .sort((a, b) => b.count - a.count || a.name.localeCompare(b.name))
+    .slice(0, 3);
 
   return (
     <AppShell title="Dashboard" crumbs={[{ label: 'UKS', href: '/' }, { label: 'Dashboard' }]}>
       <div className="dash">
         <section className="dash__kpis" aria-label="Ringkasan kunjungan">
-          <article className="kpi">
-            <span className="kpi__ico kpi__ico--green">
-              <Stethoscope className="ico" />
-            </span>
-            <span className="kpi__label">Hari ini</span>
-            <div className="kpi__value">
-              <CountUp value={todayCount} />
-              <small>kunjungan</small>
-            </div>
-            <span
-              className={`kpi__foot ${dayDelta < 0 ? 'is-down' : dayDelta > 0 ? 'is-up' : ''}`}
-            >
-              {dayDelta !== 0 &&
-                (dayDelta < 0 ? (
-                  <ArrowDownRight className="ico" />
-                ) : (
-                  <ArrowUpRight className="ico" />
-                ))}
-              {dayDelta === 0 ? 'tetap dibanding kemarin' : `${deltaText(dayDelta)} dibanding kemarin`}
-            </span>
-          </article>
-
-          <article className="kpi">
-            <span className="kpi__ico kpi__ico--blue">
-              <CalendarDays className="ico" />
-            </span>
-            <span className="kpi__label">Bulan ini</span>
-            <div className="kpi__value">
-              <CountUp value={monthTotal} />
-              <small>kunjungan</small>
-            </div>
-            <span
-              className={`kpi__foot ${
-                monthGrowth === null ? '' : monthGrowth < 0 ? 'is-down' : monthGrowth > 0 ? 'is-up' : ''
-              }`}
-            >
-              {monthGrowth === null ? (
-                'bulan berjalan'
-              ) : (
-                <>
-                  {monthGrowth !== 0 &&
-                    (monthGrowth < 0 ? (
+          <article className="kpi kpi--green">
+            <div className="kpi__head">
+              <span className="kpi__ico kpi__ico--green">
+                <Stethoscope className="ico" />
+              </span>
+              <div className="kpi__heading">
+                <span className="kpi__label">Kunjungan hari ini</span>
+                <span
+                  className={`kpi__trend ${
+                    dayDelta > 0
+                      ? 'kpi__trend--up'
+                      : dayDelta < 0
+                        ? 'kpi__trend--down'
+                        : 'kpi__trend--flat'
+                  }`}
+                >
+                  {dayDelta !== 0 ? (
+                    dayDelta < 0 ? (
                       <ArrowDownRight className="ico" />
                     ) : (
                       <ArrowUpRight className="ico" />
-                    ))}
-                  {monthGrowth === 0
-                    ? 'tetap dari bulan lalu'
-                    : `${deltaText(monthGrowth)} dari bulan lalu`}
-                </>
-              )}
-            </span>
+                    )
+                  ) : (
+                    <span className="kpi__dot" aria-hidden="true" />
+                  )}
+                  {dayDelta === 0
+                    ? 'Tetap dibanding kemarin'
+                    : `${dayDelta > 0 ? '+' : ''}${dayDelta}% dibanding kemarin`}
+                </span>
+              </div>
+            </div>
+            <div className="kpi__valueBox">
+              <div className="kpi__value">
+                <CountUp value={todayCount} />
+              </div>
+              <small className="kpi__unit">kunjungan</small>
+            </div>
+            <div className="kpi__viz kpi__viz--spark" aria-hidden="true">
+              <svg className="kpi__spark" viewBox="0 0 240 52" preserveAspectRatio="none">
+                <defs>
+                  <linearGradient id="kpiSparkGreen" x1="0" y1="0" x2="0" y2="1">
+                    <stop offset="0%" stopColor="#4ed69b" stopOpacity=".26" />
+                    <stop offset="100%" stopColor="#4ed69b" stopOpacity="0" />
+                  </linearGradient>
+                </defs>
+                <path d={todaySpark.area} fill="url(#kpiSparkGreen)" />
+                <path
+                  d={todaySpark.line}
+                  fill="none"
+                  stroke="#2aa876"
+                  strokeWidth="2.4"
+                  strokeLinecap="round"
+                  strokeLinejoin="round"
+                  vectorEffect="non-scaling-stroke"
+                />
+              </svg>
+            </div>
           </article>
 
-          <article className="kpi">
-            <span className="kpi__ico kpi__ico--red">
-              <AlertTriangle className="ico" />
-            </span>
-            <span className="kpi__label">Dirujuk tahun ini</span>
-            <div className="kpi__value">
-              <CountUp value={referredStudentsYear} />
-              <small>siswa</small>
+          <article className="kpi kpi--blue">
+            <div className="kpi__head">
+              <span className="kpi__ico kpi__ico--blue">
+                <CalendarDays className="ico" />
+              </span>
+              <div className="kpi__heading">
+                <span className="kpi__label">Kunjungan bulan ini</span>
+                <span
+                  className={`kpi__trend ${
+                    monthGrowth === null || monthGrowth === 0
+                      ? 'kpi__trend--flat'
+                      : monthGrowth < 0
+                        ? 'kpi__trend--down'
+                        : 'kpi__trend--up'
+                  }`}
+                >
+                  {monthGrowth === null || monthGrowth === 0 ? (
+                    <>
+                      <span className="kpi__dot" aria-hidden="true" />
+                      {monthGrowth === null ? 'Bulan berjalan' : 'Tetap dari bulan lalu'}
+                    </>
+                  ) : (
+                    <>
+                      {monthGrowth < 0 ? (
+                        <ArrowDownRight className="ico" />
+                      ) : (
+                        <ArrowUpRight className="ico" />
+                      )}
+                      {`${monthGrowth > 0 ? '+' : ''}${monthGrowth}% dari bulan lalu`}
+                    </>
+                  )}
+                </span>
+              </div>
             </div>
-            <span className="kpi__foot">
-              {referralRate}% dari {yearTotal} kunjungan
-            </span>
+            <div className="kpi__valueBox">
+              <div className="kpi__value">
+                <CountUp value={monthTotal} />
+              </div>
+              <small className="kpi__unit">kunjungan</small>
+            </div>
+            <div className="kpi__viz kpi__viz--spark" aria-hidden="true">
+              <svg className="kpi__spark" viewBox="0 0 240 52" preserveAspectRatio="none">
+                <defs>
+                  <linearGradient id="kpiSparkBlue" x1="0" y1="0" x2="0" y2="1">
+                    <stop offset="0%" stopColor="#6aa8ff" stopOpacity=".26" />
+                    <stop offset="100%" stopColor="#6aa8ff" stopOpacity="0" />
+                  </linearGradient>
+                </defs>
+                <path d={monthSpark.area} fill="url(#kpiSparkBlue)" />
+                <path
+                  d={monthSpark.line}
+                  fill="none"
+                  stroke="#3b7de0"
+                  strokeWidth="2.4"
+                  strokeLinecap="round"
+                  strokeLinejoin="round"
+                  vectorEffect="non-scaling-stroke"
+                />
+              </svg>
+            </div>
           </article>
 
-          <article className="kpi">
-            <span className="kpi__ico kpi__ico--blue">
-              <BedDouble className="ico" />
-            </span>
-            <span className="kpi__label">Istirahat di UKS</span>
-            <div className="kpi__value">
-              <CountUp value={returnedStudentsYear} />
-              <small>siswa</small>
+          <article className="kpi kpi--red">
+            <div className="kpi__head">
+              <span className="kpi__ico kpi__ico--red">
+                <AlertTriangle className="ico" />
+              </span>
+              <div className="kpi__heading">
+                <span className="kpi__label">Dirujuk tahun ini</span>
+              </div>
             </div>
-            <span className="kpi__foot">
-              {returnRate}% dari {yearTotal} kunjungan
-            </span>
+            <div className="kpi__valueBox">
+              <div className="kpi__value">
+                <CountUp value={referredStudentsYear} />
+              </div>
+              <small className="kpi__unit">siswa</small>
+            </div>
+            <div className="kpi__viz kpi__viz--progress">
+              <span className="kpi__caption">
+                {referralRate}% dari {yearTotal} kunjungan
+              </span>
+              <span
+                className="kpi__progress"
+                role="img"
+                aria-label={`${referralRate}% dari ${yearTotal} kunjungan dirujuk`}
+              >
+                <i style={{ width: `${Math.min(100, Math.max(0, referralRate))}%` }} />
+              </span>
+            </div>
+          </article>
+
+          <article className="kpi kpi--violet">
+            <div className="kpi__head">
+              <span className="kpi__ico kpi__ico--violet">
+                <BedDouble className="ico" />
+              </span>
+              <div className="kpi__heading">
+                <span className="kpi__label">Istirahat di UKS</span>
+              </div>
+            </div>
+            <div className="kpi__valueBox">
+              <div className="kpi__value">
+                <CountUp value={returnedStudentsYear} />
+              </div>
+              <small className="kpi__unit">siswa</small>
+            </div>
+            <div className="kpi__viz kpi__viz--progress">
+              <span className="kpi__caption">
+                {returnRate}% dari {yearTotal} kunjungan
+              </span>
+              <span
+                className="kpi__progress"
+                role="img"
+                aria-label={`${returnRate}% dari ${yearTotal} kunjungan istirahat di UKS`}
+              >
+                <i style={{ width: `${Math.min(100, Math.max(0, returnRate))}%` }} />
+              </span>
+            </div>
           </article>
         </section>
 
@@ -501,6 +680,43 @@ export default async function DashboardPage({
             </div>
           </section>
         </div>
+
+        <section className="sick" aria-label="Siswa paling sering sakit">
+          <header className="sick__head">
+            <h2>Siswa paling sering sakit</h2>
+            <span className="badge badge--plain">{sickPeriodLabel}</span>
+          </header>
+
+          {topSick.length === 0 ? (
+            <div className="empty">
+              <ClipboardList className="ico" />
+              <div className="empty__title">Belum ada data</div>
+              <div className="empty__text">
+                Siswa dengan kunjungan terbanyak akan tampil di sini.
+              </div>
+            </div>
+          ) : (
+            <div className="sick-grid">
+              {topSick.map((student, index) => (
+                <article className="card sick-card" key={student.id}>
+                  <span className={`av av--xl ${tones[index % tones.length]}`}>
+                    {student.name.charAt(0).toUpperCase()}
+                  </span>
+                  <div className="sick-card__main">
+                    <b>{student.name}</b>
+                    <small>Kelas {student.className ?? '-'}</small>
+                    <div className="sick-card__meta">
+                      <span className="badge badge--bad">{student.count}× kunjungan</span>
+                      {student.lastComplaint && (
+                        <span className="sick-card__complaint">{student.lastComplaint}</span>
+                      )}
+                    </div>
+                  </div>
+                </article>
+              ))}
+            </div>
+          )}
+        </section>
 
         <div className="dash__split dash__split--lists">
           <section className="card recent">

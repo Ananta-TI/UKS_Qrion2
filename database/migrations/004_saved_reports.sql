@@ -20,10 +20,9 @@ create table if not exists public.saved_reports (
 create index if not exists saved_reports_school_idx
   on public.saved_reports(school_id, created_at desc);
 
-drop trigger if exists set_school_id on public.saved_reports;
-create trigger set_school_id
-  before insert on public.saved_reports
-  for each row execute function public.set_school_id();
+-- school_id sudah otomatis lewat DEFAULT public.current_school_id() di atas.
+-- Tidak memakai trigger public.set_school_id() supaya migrasi ini tetap bisa
+-- dijalankan walau 001_tenant_defaults.sql belum pernah diterapkan.
 
 alter table public.saved_reports enable row level security;
 

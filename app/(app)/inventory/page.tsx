@@ -19,7 +19,6 @@ import type {
   MedicineLogRow,
   MedicineRow,
   MedicineUnit,
-  RestockResult,
 } from '@/lib/database.types';
 import {
   Package,
@@ -38,6 +37,8 @@ import {
   SlidersHorizontal,
   Pill,
   Loader2,
+  ChevronDown,
+  Lock,
 } from 'lucide-react';
 
 type Filter = 'all' | 'low' | 'expiring';
@@ -106,6 +107,9 @@ function InventoryPageInner() {
   const { confirm } = useConfirm();
 
   const [medicines, setMedicines] = useState<MedicineRow[]>([]);
+  // Semua batch obat (qty > 0) dimuat sekali agar daftar bisa dikelompokkan
+  // per tanggal kedaluwarsa tanpa query tambahan per baris.
+  const [allBatches, setAllBatches] = useState<MedicineBatchRow[]>([]);
   const [now, setNow] = useState(0);
   const [loading, setLoading] = useState(true);
   // Migrasi 010 (kolom dosage) mungkin belum dijalankan; bila belum,
@@ -139,6 +143,12 @@ function InventoryPageInner() {
   const [adjustForm, setAdjustForm] = useState({ stock: '0', reason: ADJUST_REASONS[0], note: '' });
   const [adjusting, setAdjusting] = useState(false);
 
+  // Restok dengan tanggal kedaluwarsa sendiri agar tiap penerimaan menjadi
+  // batch terpisah (mis. stok lama exp Januari, stok baru exp Juni).
+  const [restock, setRestock] = useState<MedicineRow | null>(null);
+  const [restockForm, setRestockForm] = useState({ qty: '1', expiry_date: '', note: '' });
+  const [restocking, setRestocking] = useState(false);
+
   const [importOpen, setImportOpen] = useState(false);
   const [importRows, setImportRows] = useState<ImportRow[]>([]);
   const [importSkipped, setImportSkipped] = useState(0);
@@ -158,6 +168,16 @@ function InventoryPageInner() {
         .range(from, to)
     );
     setMedicines(data);
+
+    // Batch dipakai untuk mengelompokkan stok per tanggal kedaluwarsa.
+    // Bila migrasi 002 belum dijalankan, tabel tidak ada dan daftar batch kosong.
+    const { data: batchData, error: batchError } = await supabase
+      .from('medicine_batches')
+      .select('*')
+      .gt('qty', 0)
+      .order('expiry_date', { ascending: true, nullsFirst: false });
+    setAllBatches(batchError ? [] : ((batchData ?? []) as MedicineBatchRow[]));
+
     // Deteksi kolom dosage tanpa mengganggu daftar obat.
     const { error: dosageProbe } = await supabase
       .from('medicines')
@@ -174,6 +194,13 @@ function InventoryPageInner() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
+  // Perbarui waktu acuan secara berkala supaya batch yang lewat tengah malam
+  // otomatis pindah ke daftar "Obat Kedaluwarsa" tanpa perlu reload halaman.
+  useEffect(() => {
+    const timer = setInterval(() => setNow(Date.now()), 30_000);
+    return () => clearInterval(timer);
+  }, []);
+
   useEffect(() => {
     if (searchParams.get('add') !== '1') return;
     // eslint-disable-next-line react-hooks/set-state-in-effect
@@ -183,7 +210,7 @@ function InventoryPageInner() {
   }, [searchParams, router]);
 
   // Kunci scroll halaman selama salah satu modal terbuka.
-  const modalOpen = Boolean(open || detail || adjust || importOpen);
+  const modalOpen = Boolean(open || detail || adjust || restock || importOpen);
   useEffect(() => {
     if (!modalOpen) return;
     const previous = document.body.style.overflow;
@@ -194,6 +221,7 @@ function InventoryPageInner() {
       setOpen(false);
       setDetail(null);
       setAdjust(null);
+      setRestock(null);
       setImportOpen(false);
     };
     window.addEventListener('keydown', onKey);
@@ -204,15 +232,95 @@ function InventoryPageInner() {
     };
   }, [modalOpen]);
 
-  const lowOf = (m: MedicineRow) => isLowStock(m.stock, m.min_stock);
-  const expiryWarningOf = (m: MedicineRow) => isExpiryWarning(m.expiry_date, now);
+  type MedState = {
+    validBatches: MedicineBatchRow[];
+    expiredBatches: MedicineBatchRow[];
+    validQty: number;
+    expiredQty: number;
+    fullyExpired: boolean;
+  };
 
-  const lowStock = medicines.filter(lowOf).length;
-  const expiring = medicines.filter(expiryWarningOf).length;
+  /** Batch aktif (qty > 0) milik satu obat, urut kedaluwarsa. Batch yang
+   *  sudah lewat diletakkan paling bawah agar mudah dibedakan. */
+  const batchesOf = (id: string) => {
+    const list = allBatches.filter((b) => b.medicine_id === id && (b.qty ?? 0) > 0);
+    return list.sort((a, b) => {
+      const aExp = expiryState(a.expiry_date, now) === 'expired' ? 1 : 0;
+      const bExp = expiryState(b.expiry_date, now) === 'expired' ? 1 : 0;
+      if (aExp !== bExp) return aExp - bExp;
+      const aTime = a.expiry_date ? new Date(a.expiry_date).getTime() : Number.POSITIVE_INFINITY;
+      const bTime = b.expiry_date ? new Date(b.expiry_date).getTime() : Number.POSITIVE_INFINITY;
+      return aTime - bTime;
+    });
+  };
+
+  /**
+   * Pisahkan stok tiap obat menjadi bagian yang masih berlaku dan yang sudah
+   * kedaluwarsa. Stok kedaluwarsa tidak dihitung sebagai stok aktif, dan
+   * dipindah ke daftar "Obat Kedaluwarsa" yang tidak bisa diubah.
+   */
+  const stateOf = useMemo(() => {
+    const map = new Map<string, MedState>();
+    for (const m of medicines) {
+      const all = allBatches.filter((b) => b.medicine_id === m.id && (b.qty ?? 0) > 0);
+      const validBatches = all.filter(
+        (b) => expiryState(b.expiry_date, now) !== 'expired'
+      );
+      const expiredBatches = all.filter(
+        (b) => expiryState(b.expiry_date, now) === 'expired'
+      );
+
+      let validQty: number;
+      let expiredQty: number;
+      if (all.length > 0) {
+        validQty = validBatches.reduce((sum, b) => sum + (b.qty ?? 0), 0);
+        expiredQty = expiredBatches.reduce((sum, b) => sum + (b.qty ?? 0), 0);
+      } else {
+        // Migrasi batch belum ada: pakai tanggal/stok obat.
+        const expired = expiryState(m.expiry_date, now) === 'expired';
+        validQty = expired ? 0 : m.stock ?? 0;
+        expiredQty = expired ? m.stock ?? 0 : 0;
+      }
+
+      map.set(m.id, {
+        validBatches,
+        expiredBatches,
+        validQty,
+        expiredQty,
+        fullyExpired: validQty === 0 && expiredQty > 0,
+      });
+    }
+    return map;
+  }, [medicines, allBatches, now]);
+
+  const isFullyExpired = (m: MedicineRow) => Boolean(stateOf.get(m.id)?.fullyExpired);
+
+  const activeCount = medicines.filter((m) => !stateOf.get(m.id)?.fullyExpired).length;
+
+  const lowStock = medicines.filter((m) => {
+    const st = stateOf.get(m.id);
+    return st ? isLowStock(st.validQty, m.min_stock) : false;
+  }).length;
+
+  // Hanya stok yang masih berlaku tetapi tinggal <= 30 hari. Obat yang sudah
+  // lewat punya bagian sendiri ("Obat Kedaluwarsa") di bawah daftar aktif.
+  const expiring = medicines.filter((m) => {
+    const st = stateOf.get(m.id);
+    if (!st || st.validBatches.length === 0) {
+      return st && st.validQty > 0 && expiryState(m.expiry_date, now) === 'expiring';
+    }
+    return st.validBatches.some((b) => expiryState(b.expiry_date, now) === 'expiring');
+  }).length;
 
   const filtered = useMemo(() => {
     const term = query.trim().toLowerCase();
     const rows = medicines.filter((m) => {
+      const st = stateOf.get(m.id);
+      if (!st) return false;
+      // Obat yang seluruh stoknya sudah kedaluwarsa dipindah ke daftar
+      // "Obat Kedaluwarsa" dan tidak tampil di daftar aktif.
+      if (st.fullyExpired) return false;
+
       const matchQ =
         !term ||
         m.name.toLowerCase().includes(term) ||
@@ -220,21 +328,60 @@ function InventoryPageInner() {
         (m.dosage ?? '').toLowerCase().includes(term);
       const matchF =
         filter === 'all' ||
-        (filter === 'low' && isLowStock(m.stock, m.min_stock)) ||
-        (filter === 'expiring' && isExpiryWarning(m.expiry_date, now));
+        (filter === 'low' && isLowStock(st.validQty, m.min_stock)) ||
+        (filter === 'expiring' &&
+          (st.validBatches.length > 0
+            ? st.validBatches.some((b) => expiryState(b.expiry_date, now) === 'expiring')
+            : st.validQty > 0 && expiryState(m.expiry_date, now) === 'expiring'));
       return matchQ && matchF;
     });
 
     if (sort === 'expiry') {
       return [...rows].sort((a, b) => {
-        const aTime = a.expiry_date ? new Date(a.expiry_date).getTime() : Number.POSITIVE_INFINITY;
-        const bTime = b.expiry_date ? new Date(b.expiry_date).getTime() : Number.POSITIVE_INFINITY;
+        const aDate = stateOf.get(a.id)?.validBatches[0]?.expiry_date ?? a.expiry_date;
+        const bDate = stateOf.get(b.id)?.validBatches[0]?.expiry_date ?? b.expiry_date;
+        const aTime = aDate ? new Date(aDate).getTime() : Number.POSITIVE_INFINITY;
+        const bTime = bDate ? new Date(bDate).getTime() : Number.POSITIVE_INFINITY;
         return aTime - bTime || a.name.localeCompare(b.name);
       });
     }
 
     return rows;
-  }, [medicines, query, filter, sort, now]);
+  }, [medicines, query, filter, sort, stateOf, now]);
+
+  // Daftar khusus obat kedaluwarsa: satu baris per batch yang sudah lewat.
+  const expiredRows = useMemo(() => {
+    const term = query.trim().toLowerCase();
+    const rows: { key: string; medicine: MedicineRow; expiry: string | null; qty: number }[] = [];
+    for (const m of medicines) {
+      if (
+        term &&
+        !m.name.toLowerCase().includes(term) &&
+        !(m.category ?? '').toLowerCase().includes(term)
+      ) {
+        continue;
+      }
+      const st = stateOf.get(m.id);
+      if (!st) continue;
+      if (st.expiredBatches.length > 0) {
+        for (const b of st.expiredBatches) {
+          rows.push({ key: b.id, medicine: m, expiry: b.expiry_date, qty: b.qty ?? 0 });
+        }
+      } else if (st.expiredQty > 0) {
+        rows.push({
+          key: `${m.id}:expired`,
+          medicine: m,
+          expiry: m.expiry_date,
+          qty: st.expiredQty,
+        });
+      }
+    }
+    return rows.sort((a, b) => {
+      const aTime = a.expiry ? new Date(a.expiry).getTime() : Number.POSITIVE_INFINITY;
+      const bTime = b.expiry ? new Date(b.expiry).getTime() : Number.POSITIVE_INFINITY;
+      return aTime - bTime || a.medicine.name.localeCompare(b.medicine.name);
+    });
+  }, [medicines, stateOf, query]);
 
   // Paginasi di klien: seluruh obat sudah dimuat untuk hitungan KPI & filter.
   const totalPages = Math.max(1, Math.ceil(filtered.length / PAGE_SIZE));
@@ -242,89 +389,173 @@ function InventoryPageInner() {
   const currentPage = Math.min(page, totalPages - 1);
   const paged = filtered.slice(currentPage * PAGE_SIZE, currentPage * PAGE_SIZE + PAGE_SIZE);
 
-  async function addStock(id: string, qty: number) {
-    const m = medicines.find((x) => x.id === id);
-    const name = m?.name ?? 'obat';
+  function openRestock(m: MedicineRow) {
+    // Obat kedaluwarsa sepenuhnya terkunci: tidak ada aksi apa pun,
+    // termasuk menambah stok baru.
+    if (isFullyExpired(m)) {
+      toast.error(
+        'Obat kedaluwarsa terkunci dan tidak bisa diubah atau ditambah stoknya.',
+        'Obat Terkunci'
+      );
+      return;
+    }
+    setDetail(null);
+    setRestock(m);
+    const list = allBatches
+      .filter((b) => b.medicine_id === m.id && (b.qty ?? 0) > 0)
+      .sort((a, b) => {
+        const aTime = a.expiry_date ? new Date(a.expiry_date).getTime() : Number.POSITIVE_INFINITY;
+        const bTime = b.expiry_date ? new Date(b.expiry_date).getTime() : Number.POSITIVE_INFINITY;
+        return aTime - bTime;
+      });
+    const firstValid = list.find((b) => expiryState(b.expiry_date, now) !== 'expired');
+    const validMedicineExpiry =
+      m.expiry_date && expiryState(m.expiry_date, now) !== 'expired' ? m.expiry_date : '';
+    setRestockForm({
+      qty: '1',
+      expiry_date: firstValid?.expiry_date ?? validMedicineExpiry,
+      note: '',
+    });
+  }
+
+  async function saveRestock() {
+    if (!restock) return;
+    if (isFullyExpired(restock)) {
+      setRestock(null);
+      toast.error(
+        'Obat sudah kedaluwarsa dan terkunci. Stok tidak bisa ditambah.',
+        'Obat Terkunci'
+      );
+      return;
+    }
+
+    const qty = parseInt(restockForm.qty, 10);
+    if (!Number.isFinite(qty) || qty <= 0) {
+      toast.error('Jumlah stok harus 1 atau lebih.', 'Stok Gagal Ditambah');
+      return;
+    }
+
+    const expiry = restockForm.expiry_date || null;
+    if (expiry && expiryState(expiry, Date.now()) === 'expired') {
+      toast.error(
+        'Tanggal kedaluwarsa harus setelah hari ini. Batch kedaluwarsa akan langsung terkunci.',
+        'Tanggal Tidak Valid'
+      );
+      return;
+    }
+    const expiryText = expiry
+      ? new Date(expiry).toLocaleDateString('id-ID', { day: '2-digit', month: 'long', year: 'numeric' })
+      : 'tanpa tanggal kedaluwarsa';
+    const note = restockForm.note.trim() || `Restok (exp ${expiryText})`;
 
     const ok = await confirm({
       title: 'Tambah stok obat?',
-      message: `Stok ${name} akan ditambah sebanyak ${qty}. Perubahan ini akan dicatat di riwayat stok.`,
+      message: `Stok ${restock.name} akan ditambah ${qty} ${restock.unit ?? ''}.`,
+      detail: `Batch baru dicatat dengan kedaluwarsa ${expiryText}.`,
       confirmLabel: 'Ya, tambah stok',
     });
     if (!ok) return;
 
-    // Jalur utama: RPC atomik (stok + log + batch dalam satu transaksi).
-    const { data, error } = await supabase.rpc('restock_medicine', {
-      p_medicine: id,
-      p_qty: qty,
-      p_note: 'Restok',
-    });
+    setRestocking(true);
 
-    if (error) {
-      // Fallback compare-and-set bila migrasi 008 belum dijalankan.
-      const { data: fresh, error: readError } = await supabase
-        .from('medicines')
-        .select('id,stock')
-        .eq('id', id)
-        .maybeSingle();
+    // Baca stok terkini lalu compare-and-set agar tidak menimpa perubahan lain.
+    const { data: fresh, error: readError } = await supabase
+      .from('medicines')
+      .select('id,stock')
+      .eq('id', restock.id)
+      .maybeSingle();
 
-      if (readError || !fresh) {
-        toast.error(
-          `Gagal menambah stok: ${readError?.message ?? 'obat tidak ditemukan'}`,
-          'Stok Gagal Diperbarui'
-        );
-        return;
-      }
+    if (readError || !fresh) {
+      setRestocking(false);
+      toast.error(
+        `Gagal menambah stok: ${readError?.message ?? 'obat tidak ditemukan'}`,
+        'Stok Gagal Diperbarui'
+      );
+      return;
+    }
 
-      const before = fresh.stock ?? 0;
-      const { data: updated } = await supabase
-        .from('medicines')
-        .update({ stock: before + qty })
-        .eq('id', id)
-        .eq('stock', before)
-        .select('id')
-        .maybeSingle();
+    const before = fresh.stock ?? 0;
+    const { data: updated } = await supabase
+      .from('medicines')
+      .update({ stock: before + qty })
+      .eq('id', restock.id)
+      .eq('stock', before)
+      .select('id')
+      .maybeSingle();
 
-      if (!updated) {
-        toast.error('Stok berubah saat diproses. Coba lagi.', 'Stok Gagal Diperbarui');
-        load();
-        return;
-      }
+    if (!updated) {
+      setRestocking(false);
+      toast.error('Stok berubah saat diproses. Coba lagi.', 'Stok Gagal Diperbarui');
+      load();
+      return;
+    }
 
-      const { error: logError } = await supabase
-        .from('medicine_logs')
-        .insert({ medicine_id: id, type: 'in', qty, notes: 'Restok' });
-      if (logError && !isMissingTable(logError)) {
-        toast.error('Stok bertambah, tetapi riwayat stok gagal dicatat.', 'Peringatan');
-      }
+    const { error: logError } = await supabase
+      .from('medicine_logs')
+      .insert({ medicine_id: restock.id, type: 'in', qty, notes: note });
+    if (logError && !isMissingTable(logError)) {
+      toast.error('Stok bertambah, tetapi riwayat stok gagal dicatat.', 'Peringatan');
+    }
 
-      const { error: batchError } = await supabase
-        .from('medicine_batches')
-        .insert({ medicine_id: id, qty, expiry_date: m?.expiry_date ?? null, notes: 'Restok' });
-      if (batchError && !isMissingTable(batchError)) {
-        toast.error('Stok bertambah, tetapi batch penerimaan gagal dicatat.', 'Peringatan');
-      }
+    // Batch baru dengan tanggal kedaluwarsa pilihan pengguna.
+    const { error: batchError } = await supabase
+      .from('medicine_batches')
+      .insert({ medicine_id: restock.id, qty, expiry_date: expiry, notes: note });
+    const batchMissing = Boolean(batchError && isMissingTable(batchError));
+    if (batchError && !batchMissing) {
+      toast.error('Stok bertambah, tetapi batch penerimaan gagal dicatat.', 'Peringatan');
+    }
+
+    // Selaraskan medicines.expiry_date dengan batch VALID terdekat. Tanpa ini
+    // dashboard/label lama tetap menunjuk batch yang sudah lewat walau sudah
+    // ada stok baru yang masih berlaku.
+    let nextExpiry: string | null = expiry;
+    if (batchMissing) {
+      // Tanpa tabel batch, stok lama dan baru belum bisa dipisah. Jangan
+      // memperpanjang tanggal obat lama, supaya stok kedaluwarsa tidak
+      // dianggap berlaku. Pengguna perlu menjalankan migrasi 002.
+      nextExpiry = restock.expiry_date ?? null;
+      toast.error(
+        'Stok bertambah, tetapi pemisahan per kedaluwarsa belum aktif. Jalankan migrasi 002 di Supabase agar batch lama dan baru terpisah otomatis.',
+        'Fitur Batch Belum Aktif'
+      );
     } else {
-      const result = data as RestockResult | null;
-      if (result && result.ok === false) {
-        toast.error(
-          result.error === 'forbidden'
-            ? 'Anda tidak berwenang menambah stok obat ini.'
-            : 'Gagal menambah stok obat.',
-          'Stok Gagal Diperbarui'
-        );
-        return;
+      const { data: batchRows, error: batchReadError } = await supabase
+        .from('medicine_batches')
+        .select('expiry_date,qty')
+        .eq('medicine_id', restock.id)
+        .gt('qty', 0);
+
+      if (!batchReadError) {
+        const rows = (batchRows ?? []) as { expiry_date: string | null; qty: number }[];
+        const nowTs = Date.now();
+        nextExpiry =
+          rows
+            .map((b) => b.expiry_date)
+            .filter((d): d is string => Boolean(d) && expiryState(d, nowTs) !== 'expired')
+            .sort((a, b) => new Date(a).getTime() - new Date(b).getTime())[0] ?? null;
       }
+    }
+
+    const { error: expiryError } = await supabase
+      .from('medicines')
+      .update({ expiry_date: nextExpiry })
+      .eq('id', restock.id);
+    if (expiryError && !isMissingTable(expiryError)) {
+      console.warn('[inventaris] gagal menyelaraskan tanggal kedaluwarsa:', expiryError.message);
     }
 
     await logClientActivity({
       action: 'restock',
       entity: 'medicine',
-      entityId: id,
-      summary: `Menambah stok ${name} sebanyak ${qty}`,
-      metadata: { stock_before: m?.stock ?? 0, added: qty },
+      entityId: restock.id,
+      summary: `Menambah stok ${restock.name} sebanyak ${qty} (exp ${expiryText})`,
+      metadata: { stock_before: before, added: qty, expiry_date: expiry },
     });
-    toast.success(`Stok ${name} berhasil ditambah ${qty}.`, 'Stok Diperbarui');
+
+    setRestocking(false);
+    setRestock(null);
+    toast.success(`Stok ${restock.name} berhasil ditambah ${qty}.`, 'Stok Diperbarui');
     load();
   }
 
@@ -346,6 +577,10 @@ function InventoryPageInner() {
   }
 
   function openEdit(m: MedicineRow) {
+    if (isFullyExpired(m)) {
+      toast.error('Obat kedaluwarsa terkunci dan tidak bisa diubah.', 'Obat Terkunci');
+      return;
+    }
     setDetail(null);
     setEditing(m);
     setForm({
@@ -368,7 +603,29 @@ function InventoryPageInner() {
       return;
     }
 
+    if (editing && isFullyExpired(editing)) {
+      setOpen(false);
+      setEditing(null);
+      toast.error('Obat kedaluwarsa terkunci dan tidak bisa diubah.', 'Obat Terkunci');
+      return;
+    }
+
     const stock = parseInt(form.stock || '0', 10) || 0;
+
+    // Tolak tanggal yang sudah lewat untuk obat/batch baru. Saat mengedit,
+    // tanggal lama yang tidak diubah tetap boleh disimpan (data legacy).
+    const expiryChanged = !editing || form.expiry_date !== (editing.expiry_date ?? '');
+    if (
+      expiryChanged &&
+      form.expiry_date &&
+      expiryState(form.expiry_date, Date.now()) === 'expired'
+    ) {
+      toast.error(
+        'Tanggal kedaluwarsa harus setelah hari ini.',
+        'Tanggal Tidak Valid'
+      );
+      return;
+    }
 
     const ok = await confirm({
       title: editing ? 'Simpan perubahan obat?' : 'Tambah obat baru?',
@@ -453,6 +710,10 @@ function InventoryPageInner() {
   }
 
   async function removeMedicine(m: MedicineRow) {
+    if (isFullyExpired(m)) {
+      toast.error('Obat kedaluwarsa dikunci dan tidak bisa dihapus.', 'Obat Terkunci');
+      return;
+    }
     const ok = await confirm({
       title: 'Hapus obat?',
       message: `Obat ${m.name} akan dihapus permanen.`,
@@ -507,6 +768,10 @@ function InventoryPageInner() {
   }
 
   function openAdjust(m: MedicineRow) {
+    if (isFullyExpired(m)) {
+      toast.error('Obat kedaluwarsa dikunci dan tidak bisa dikoreksi stoknya.', 'Obat Terkunci');
+      return;
+    }
     setDetail(null);
     setAdjust(m);
     setAdjustForm({ stock: String(m.stock ?? 0), reason: ADJUST_REASONS[0], note: '' });
@@ -518,6 +783,11 @@ function InventoryPageInner() {
 
   async function saveAdjust() {
     if (!adjust) return;
+    if (isFullyExpired(adjust)) {
+      setAdjust(null);
+      toast.error('Obat kedaluwarsa terkunci dan tidak bisa dikoreksi.', 'Obat Terkunci');
+      return;
+    }
 
     if (!Number.isFinite(adjustTarget) || adjustTarget < 0) {
       toast.error('Stok baru harus berupa angka 0 atau lebih.', 'Koreksi Gagal');
@@ -824,7 +1094,7 @@ function InventoryPageInner() {
             <Package className="ico" />
           </span>
           <div className="inv-tile__label">Jenis obat</div>
-          <div className="inv-tile__value"><CountUp value={medicines.length} /></div>
+          <div className="inv-tile__value"><CountUp value={activeCount} /></div>
           <div className="inv-tile__sub">terdaftar di UKS</div>
         </div>
         <div className="inv-tile">
@@ -868,7 +1138,7 @@ function InventoryPageInner() {
               setPage(0);
             }}
           >
-            Semua <b>{medicines.length}</b>
+            Semua <b>{activeCount}</b>
           </button>
           <button
             type="button"
@@ -943,9 +1213,31 @@ function InventoryPageInner() {
               <span>Aksi</span>
             </div>
             {paged.map((m) => {
-              const low = lowOf(m);
-              const exp = expiryWarningOf(m);
-              const pc = Math.max(4, Math.min(100, Math.round(((m.stock ?? 0) / Math.max(1, (m.min_stock ?? 5) * 3)) * 100)));
+              const st = stateOf.get(m.id);
+              const batches = [...(st?.validBatches ?? [])].sort((a, b) => {
+                const aTime = a.expiry_date ? new Date(a.expiry_date).getTime() : Number.POSITIVE_INFINITY;
+                const bTime = b.expiry_date ? new Date(b.expiry_date).getTime() : Number.POSITIVE_INFINITY;
+                return aTime - bTime;
+              });
+              const validQty = st?.validQty ?? 0;
+              const expiredQty = st?.expiredQty ?? 0;
+              const low = isLowStock(validQty, m.min_stock);
+              const pc = Math.max(
+                4,
+                Math.min(100, Math.round((validQty / Math.max(1, (m.min_stock ?? 5) * 3)) * 100))
+              );
+              const totalBatchQty = batches.reduce((sum, b) => sum + (b.qty ?? 0), 0);
+              const nearest = batches[0];
+              const exp = batches.some((b) => isExpiryWarning(b.expiry_date, now));
+              const fmtDate = (value: string | null) =>
+                value
+                  ? new Date(value).toLocaleDateString('id-ID', {
+                      day: '2-digit',
+                      month: 'short',
+                      year: 'numeric',
+                    })
+                  : 'Tanpa tanggal';
+
               return (
                 <div className="inv-row" key={m.id}>
                   <span className="inv-row__ico">
@@ -965,9 +1257,14 @@ function InventoryPageInner() {
                   </div>
                   <div className="inv-row__stock">
                     <div className="inv-row__stockval">
-                      <b>{m.stock}</b> {m.unit}
+                      <b>{validQty}</b> {m.unit}
                       {low && <span className="badge badge--bad" style={{ marginLeft: 6 }}>Menipis</span>}
                     </div>
+                    {expiredQty > 0 && (
+                      <div className="inv-row__expired">
+                        {expiredQty} {m.unit ?? ''} kedaluwarsa (dipisah)
+                      </div>
+                    )}
                     <div className="meter">
                       <i
                         style={{
@@ -981,18 +1278,59 @@ function InventoryPageInner() {
                   </div>
                   <div className="inv-row__loc">{m.location ?? '-'}</div>
                   <div className={`inv-row__exp${exp ? ' is-warn' : ''}`}>
-                    {m.expiry_date ? new Date(m.expiry_date).toLocaleDateString('id-ID') : '—'}
-                    {exp && (
-                      <span>
-                        {Math.ceil((new Date(m.expiry_date as string).getTime() - now) / (24 * 60 * 60 * 1000)) < 0
-                          ? 'Sudah kedaluwarsa'
-                          : `${Math.max(1, Math.ceil((new Date(m.expiry_date as string).getTime() - now) / (24 * 60 * 60 * 1000)))} hari lagi`}
-                      </span>
+                    {batches.length > 0 ? (
+                      <details className="batch-pick">
+                        <summary>
+                          <span className="batch-pick__sum">
+                            <Clock className="ico" />
+                            {nearest ? fmtDate(nearest.expiry_date) : 'Tanpa tanggal'}
+                            <ChevronDown className="ico batch-pick__chev" />
+                          </span>
+                          <span className="batch-pick__count">
+                            {batches.length} batch · {totalBatchQty} {m.unit ?? ''}
+                          </span>
+                        </summary>
+                        <div className="batch-pick__menu">
+                          {batches.map((b) => {
+                            const state = expiryState(b.expiry_date, now);
+                            return (
+                              <div className="batch-pick__item" key={b.id}>
+                                <span className="batch-pick__date">{fmtDate(b.expiry_date)}</span>
+                                <b>
+                                  {b.qty} {m.unit ?? ''}
+                                </b>
+                                <span
+                                  className={`batch-pick__tag${
+                                    state === 'expiring' ? ' is-warn' : ''
+                                  }`}
+                                >
+                                  {state === 'expiring' ? 'Segera' : 'Aman'}
+                                </span>
+                              </div>
+                            );
+                          })}
+                        </div>
+                      </details>
+                    ) : (
+                      <>
+                        {m.expiry_date ? fmtDate(m.expiry_date) : '—'}
+                        {exp && m.expiry_date && (
+                          <span>
+                            {Math.max(
+                              1,
+                              Math.ceil(
+                                (new Date(m.expiry_date).getTime() - now) / (24 * 60 * 60 * 1000)
+                              )
+                            )}{' '}
+                            hari lagi
+                          </span>
+                        )}
+                      </>
                     )}
                   </div>
                   <div className="inv-row__actions">
-                    <button type="button" className="btn btn--ghost btn--xs" onClick={() => addStock(m.id, 1)}>
-                      <TrendingUp className="ico" /> +1
+                    <button type="button" className="btn btn--ghost btn--xs" onClick={() => openRestock(m)}>
+                      <TrendingUp className="ico" /> + Stok
                     </button>
                     <button
                       type="button"
@@ -1032,6 +1370,67 @@ function InventoryPageInner() {
 
       <Pager page={currentPage} pageSize={PAGE_SIZE} total={filtered.length} onPageChange={setPage} unit="obat" />
 
+      {/* Obat kedaluwarsa dipisah: data terkunci total, tidak ada aksi apa pun. */}
+      {expiredRows.length > 0 && (
+        <section className="card expired-list" aria-label="Obat kedaluwarsa">
+          <header className="expired-list__head">
+            <div className="expired-list__title">
+              <span className="expired-list__ico">
+                <Lock className="ico" />
+              </span>
+              <div>
+                <b>Obat Kedaluwarsa</b>
+                <span>
+                  {expiredRows.length} batch terkunci. Tidak dapat dipakai, diubah,
+                  ditambah, atau dihapus.
+                </span>
+              </div>
+            </div>
+            <span className="badge badge--bad">{expiredRows.length} batch</span>
+          </header>
+
+          <div className="expired-list__rows">
+            {expiredRows.map((row) => (
+              <div className="expired-row" key={row.key}>
+                <span className="expired-row__ico">
+                  <Pill className="ico" />
+                </span>
+                <div className="expired-row__name">
+                  <b>{row.medicine.name}</b>
+                  <small>
+                    {row.medicine.category || 'Tanpa kategori'} ·{' '}
+                    {row.medicine.unit ?? 'pcs'}
+                  </small>
+                </div>
+                <div className="expired-row__meta">
+                  <span>Kedaluwarsa</span>
+                  <b>
+                    {row.expiry
+                      ? new Date(row.expiry).toLocaleDateString('id-ID', {
+                          day: '2-digit',
+                          month: 'short',
+                          year: 'numeric',
+                        })
+                      : 'Tanpa tanggal'}
+                  </b>
+                </div>
+                <div className="expired-row__meta">
+                  <span>Sisa stok</span>
+                  <b>
+                    {row.qty} {row.medicine.unit ?? ''}
+                  </b>
+                </div>
+                <div className="expired-row__actions">
+                  <span className="inv-locked">
+                    <Lock className="ico" /> Terkunci
+                  </span>
+                </div>
+              </div>
+            ))}
+          </div>
+        </section>
+      )}
+
       {/* Detail obat: batch + riwayat stok */}
       {detail && (
         <ModalPortal>
@@ -1059,20 +1458,26 @@ function InventoryPageInner() {
               <div className="sheet__body">
                 <div className="detail-grid">
                   <div>
-                    <span className="detail-grid__label">Stok saat ini</span>
-                    <b>{detail.stock ?? 0}</b>
+                    <span className="detail-grid__label">Stok aktif</span>
+                    <b>{stateOf.get(detail.id)?.validQty ?? detail.stock ?? 0}</b>
                   </div>
                   <div>
-                    <span className="detail-grid__label">Stok minimum</span>
-                    <b>{detail.min_stock ?? 5}</b>
+                    <span className="detail-grid__label">Stok kedaluwarsa</span>
+                    <b style={{ color: (stateOf.get(detail.id)?.expiredQty ?? 0) > 0 ? 'var(--bad)' : undefined }}>
+                      {stateOf.get(detail.id)?.expiredQty ?? 0}
+                    </b>
                   </div>
                   <div>
-                    <span className="detail-grid__label">Kedaluwarsa</span>
+                    <span className="detail-grid__label">Kedaluwarsa terdekat</span>
                     <b>
                       {detail.expiry_date
                         ? new Date(detail.expiry_date).toLocaleDateString('id-ID')
                         : '—'}
                     </b>
+                  </div>
+                  <div>
+                    <span className="detail-grid__label">Stok minimum</span>
+                    <b>{detail.min_stock ?? 5}</b>
                   </div>
                 </div>
 
@@ -1159,28 +1564,41 @@ function InventoryPageInner() {
               </div>
 
               <div className="sheet__foot" style={{ justifyContent: 'space-between' }}>
-                <button
-                  type="button"
-                  className="btn btn--ghost btn--sm"
-                  onClick={() => openAdjust(detail)}
-                >
-                  <SlidersHorizontal className="ico" /> Koreksi stok
-                </button>
-                <div className="flex items-center gap-2">
-                  <button
-                    type="button"
-                    className="btn btn--ghost btn--sm"
-                    onClick={() => {
-                      void addStock(detail.id, 1);
-                      setDetail(null);
-                    }}
-                  >
-                    <TrendingUp className="ico" /> +1 Stok
-                  </button>
-                  <button type="button" className="btn btn--primary btn--sm" onClick={() => openEdit(detail)}>
-                    <Pencil className="ico" /> Edit
-                  </button>
-                </div>
+                {isFullyExpired(detail) ? (
+                  <div className="note note--bad" style={{ margin: 0, flex: 1 }}>
+                    <Lock className="ico" />
+                    <div>
+                      Stok obat ini sudah kedaluwarsa. Data terkunci dan tidak dapat
+                      diubah, ditambah, atau dipakai.
+                    </div>
+                  </div>
+                ) : (
+                  <>
+                    <button
+                      type="button"
+                      className="btn btn--ghost btn--sm"
+                      onClick={() => openAdjust(detail)}
+                    >
+                      <SlidersHorizontal className="ico" /> Koreksi stok
+                    </button>
+                    <div className="flex items-center gap-2">
+                      <button
+                        type="button"
+                        className="btn btn--ghost btn--sm"
+                        onClick={() => openRestock(detail)}
+                      >
+                        <TrendingUp className="ico" /> + Stok
+                      </button>
+                      <button
+                        type="button"
+                        className="btn btn--primary btn--sm"
+                        onClick={() => openEdit(detail)}
+                      >
+                        <Pencil className="ico" /> Edit
+                      </button>
+                    </div>
+                  </>
+                )}
               </div>
             </div>
           </div>
@@ -1281,6 +1699,119 @@ function InventoryPageInner() {
                 </button>
                 <button type="submit" className="btn btn--primary" disabled={adjusting}>
                   <Save className="ico" /> {adjusting ? 'Menyimpan…' : 'Simpan Koreksi'}
+                </button>
+              </div>
+            </form>
+          </div>
+        </ModalPortal>
+      )}
+
+      {/* Tambah stok: batch baru dengan kedaluwarsa sendiri */}
+      {restock && (
+        <ModalPortal>
+          <div className="overlay" onClick={() => setRestock(null)}>
+            <form
+              className="sheet"
+              style={{ maxWidth: 460 }}
+              onClick={(e) => e.stopPropagation()}
+              onSubmit={(event) => {
+                event.preventDefault();
+                void saveRestock();
+              }}
+              role="dialog"
+              aria-modal="true"
+              aria-label="Tambah stok obat"
+            >
+              <div className="sheet__head">
+                <div>
+                  <div className="sheet__title">Tambah Stok</div>
+                  <div className="sheet__sub">{restock.name}</div>
+                </div>
+                <button type="button" className="ibtn" onClick={() => setRestock(null)} aria-label="Tutup">
+                  <X className="ico" />
+                </button>
+              </div>
+
+              <div className="sheet__body">
+                <div className="note">
+                  <Pill className="ico" />
+                  <div>
+                    Setiap penambahan stok disimpan sebagai batch dengan tanggal kedaluwarsa sendiri. Stok
+                    lama dan stok baru tampil terpisah di kolom kedaluwarsa.
+                  </div>
+                </div>
+
+                <div className="sheet__grid">
+                  <div className="field">
+                    <label className="field__label">Jumlah</label>
+                    <input
+                      className="input"
+                      type="number"
+                      min={1}
+                      value={restockForm.qty}
+                      onChange={(e) => setRestockForm({ ...restockForm, qty: e.target.value })}
+                      autoFocus
+                    />
+                  </div>
+                  <div className="field">
+                    <label className="field__label">Tanggal kedaluwarsa</label>
+                    <input
+                      className="input"
+                      type="date"
+                      value={restockForm.expiry_date}
+                      onChange={(e) =>
+                        setRestockForm({ ...restockForm, expiry_date: e.target.value })
+                      }
+                    />
+                  </div>
+                  <div className="field field--wide">
+                    <label className="field__label">Catatan (opsional)</label>
+                    <input
+                      className="input"
+                      value={restockForm.note}
+                      onChange={(e) => setRestockForm({ ...restockForm, note: e.target.value })}
+                      placeholder="cth. pembelian dari apotek"
+                    />
+                  </div>
+                </div>
+
+                {batchesOf(restock.id).length > 0 && (
+                  <div className="detail-block">
+                    <span className="detail-grid__label">Batch saat ini</span>
+                    <div className="batch-pick__static">
+                      {batchesOf(restock.id).map((batch) => {
+                        const state = expiryState(batch.expiry_date, now);
+                        return (
+                          <div
+                            className={`batch-pick__item${state === 'expired' ? ' is-expired' : ''}`}
+                            key={batch.id}
+                          >
+                            <span className="batch-pick__date">
+                              {batch.expiry_date
+                                ? new Date(batch.expiry_date).toLocaleDateString('id-ID', {
+                                    day: '2-digit',
+                                    month: 'short',
+                                    year: 'numeric',
+                                  })
+                                : 'Tanpa tanggal'}
+                            </span>
+                            <b>
+                              {batch.qty} {restock.unit ?? ''}
+                            </b>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  </div>
+                )}
+              </div>
+
+              <div className="sheet__foot">
+                <button type="button" className="btn btn--ghost" onClick={() => setRestock(null)}>
+                  Batal
+                </button>
+                <button type="submit" className="btn btn--primary" disabled={restocking}>
+                  <Save className="ico" /> {restocking ? 'Menyimpan…' : 'Simpan Stok'}
                 </button>
               </div>
             </form>

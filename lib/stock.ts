@@ -16,13 +16,32 @@ export const DEFAULT_MIN_STOCK = 5;
 
 export type ExpiryState = 'none' | 'expired' | 'expiring' | 'ok';
 
+/**
+ * Waktu kedaluwarsa dalam zona waktu lokal.
+ *
+ * Kolom `date` dari Supabase berbentuk `YYYY-MM-DD`. Bila di-parse dengan
+ * `new Date()` biasa, nilainya menjadi tengah malam UTC sehingga tanggal yang
+ * sama dengan hari ini masih dianggap berlaku sampai pukul 07.00 WIB. Di sini
+ * tanggal tersebut dipetakan ke awal hari lokal agar sama dengan aturan
+ * database (`expiry_date > current_date`).
+ */
+function expiryTime(expiryDate: string): number {
+  const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(expiryDate);
+  if (!match) return new Date(expiryDate).getTime();
+  return new Date(
+    Number(match[1]),
+    Number(match[2]) - 1,
+    Number(match[3])
+  ).getTime();
+}
+
 /** Status kedaluwarsa sebuah tanggal (friksi waktu dihitung dari `now`). */
 export function expiryState(
   expiryDate: string | null | undefined,
   now: number
 ): ExpiryState {
   if (!expiryDate) return 'none';
-  const time = new Date(expiryDate).getTime();
+  const time = expiryTime(expiryDate);
   if (Number.isNaN(time)) return 'none';
   if (time <= now) return 'expired';
   if (time <= now + EXPIRY_SOON_DAYS * DAY_MS) return 'expiring';
